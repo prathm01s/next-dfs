@@ -9,9 +9,39 @@
 #include <string.h>
 #include <unistd.h>
 #include <dirent.h>   // For directory scanning during catch-up replication
+#include <time.h>
+#include <errno.h>
 #ifndef DT_REG
 #define DT_REG 8
 #endif
+
+static int drain_payload_bytes(int sock, uint32_t payload_len) {
+    char junk[512];
+    uint32_t remaining = payload_len;
+    while (remaining > 0) {
+        uint32_t chunk = remaining > sizeof(junk) ? sizeof(junk) : remaining;
+        if (recv_payload(sock, junk, chunk) <= 0) {
+            return -1;
+        }
+        remaining -= chunk;
+    }
+    return 0;
+}
+
+static int recv_payload_checked(int sock, void* dst, size_t dst_size, uint32_t payload_len, const char* ctx) {
+    if (payload_len > dst_size) {
+        ss_log("HANDLER: Oversized payload in %s (%u > %zu). Draining and closing.",
+               ctx, payload_len, dst_size);
+        drain_payload_bytes(sock, payload_len);
+        errno = EMSGSIZE;
+        return -1;
+    }
+    if (recv_payload(sock, dst, payload_len) <= 0) {
+        ss_log("HANDLER: Failed receiving payload in %s", ctx);
+        return -1;
+    }
+    return 0;
+}
 
 void* handle_connection(void* arg) {
     ConnectionArg* conn_arg = (ConnectionArg*)arg;
@@ -37,7 +67,10 @@ void* handle_connection(void* arg) {
         // If not ready, wait a bit (up to 5 seconds)
         int retries = 50;
         while (!g_ss_ready && retries > 0) {
-            usleep(100000); // 100ms
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = 100000000L; // 100ms
+            nanosleep(&ts, NULL);
             retries--;
         }
         
@@ -52,21 +85,30 @@ void* handle_connection(void* arg) {
         if (header.type == MSG_C2S_READ) {
             ss_log("HANDLER: Routing to ss_handle_read() for message type %d", header.type);
             Req_FileOp req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_C2S_READ") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_read(sock, &req);
         } else if (header.type == MSG_C2S_STREAM) {
             ss_log("HANDLER: Routing to ss_handle_stream() for message type %d", header.type);
             Req_FileOp req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_C2S_STREAM") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_stream(sock, &req);
         } else if (header.type == MSG_C2S_WRITE) {
             if (header.payload_len > sizeof(Req_Write_Transaction)) {
-                ss_log("HANDLER: Payload too large for WRITE (%d > %lu)", header.payload_len, sizeof(Req_Write_Transaction));
+                ss_log("HANDLER: Payload too large for WRITE (%u > %zu)", header.payload_len, sizeof(Req_Write_Transaction));
                 close(sock);
                 return NULL;
             }
             Req_Write_Transaction req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_C2S_WRITE") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_write_transaction(sock, &req);
             // WRITE transaction handles multiple messages, so return early
             // The socket will be closed after the transaction completes
@@ -74,11 +116,17 @@ void* handle_connection(void* arg) {
             return NULL;
         } else if (header.type == MSG_C2S_UNDO) {
             Req_FileOp req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_C2S_UNDO") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_undo(sock, &req);
         } else if (header.type == MSG_C2S_CHECKPOINT_OP) {
             Req_Checkpoint req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_C2S_CHECKPOINT_OP") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_checkpoint(sock, &req);
         }
         // NOTE: C2S_WRITE_DATA and C2S_WRITE_ETIRW are handled *inside* ss_handle_write_transaction
@@ -95,35 +143,59 @@ void* handle_connection(void* arg) {
         // This is a single-request connection. Process it.
         if (header.type == MSG_N2S_CREATE_FILE) {
             Req_FileOp req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_N2S_CREATE_FILE") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_create_file(sock, &req);
         } else if (header.type == MSG_N2S_DELETE_FILE) {
             Req_FileOp req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_N2S_DELETE_FILE") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_delete_file(sock, &req);
         } else if (header.type == MSG_N2S_GET_INFO) {
             Req_FileOp req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_N2S_GET_INFO") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_get_info(sock, &req);
         } else if (header.type == MSG_N2S_EXEC_GET_CONTENT) {
             Req_FileOp req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_N2S_EXEC_GET_CONTENT") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_get_content_for_exec(sock, &req);
         } else if (header.type == MSG_N2S_SYNC_FROM_BACKUP) {
             Req_SyncFromBackup req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_N2S_SYNC_FROM_BACKUP") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_sync_from_backup(sock, &req);
         } else if (header.type == MSG_N2S_SYNC_TO_PRIMARY) {
             Req_SyncToPrimary req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_N2S_SYNC_TO_PRIMARY") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_sync_to_primary(sock, &req);
         } else if (header.type == MSG_N2S_RE_REPLICATE_ALL) {
             Req_ReReplicate req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_N2S_RE_REPLICATE_ALL") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_re_replicate_all(sock, &req);
         } else if (header.type == MSG_N2S_UPDATE_BACKUP) {
             Req_UpdateBackup req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_N2S_UPDATE_BACKUP") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_update_backup(sock, &req);
         }
 
@@ -137,7 +209,10 @@ void* handle_connection(void* arg) {
             return NULL; // Socket closed by handler
         } else if (header.type == MSG_S2S_START_RECOVERY) {
             Req_StartRecovery req;
-            recv_payload(sock, &req, header.payload_len);
+            if (recv_payload_checked(sock, &req, sizeof(req), header.payload_len, "MSG_S2S_START_RECOVERY") < 0) {
+                close(sock);
+                return NULL;
+            }
             ss_handle_recovery_connection(sock, &req);
             return NULL; // Socket closed by handler
         }
@@ -173,14 +248,30 @@ void ss_handle_update_backup(int ns_sock, Req_UpdateBackup* req) {
     
     // Update global backup information (with mutex protection)
     pthread_mutex_lock(&g_backup_config_mutex);
-    if (req->backup_ss_id != -1 && strlen(req->backup_ip) > 0) {
-        strncpy(g_backup_ip, req->backup_ip, 16);
-        g_backup_ip[15] = '\0';
-        g_backup_port = req->backup_port;
-        pthread_mutex_unlock(&g_backup_config_mutex);
-        
-        ss_log("HANDLER: Backup assignment updated - will replicate to %s:%d (SS ID %d)",
-               req->backup_ip, req->backup_port, req->backup_ss_id);
+    g_backup_count = req->num_backup_servers;
+    if (g_backup_count < 0) g_backup_count = 0;
+    if (g_backup_count > MAX_BACKUP_SERVERS) g_backup_count = MAX_BACKUP_SERVERS;
+
+    for (int i = 0; i < MAX_BACKUP_SERVERS; i++) {
+        g_backup_ss_ids[i] = -1;
+        g_backup_ports[i] = 0;
+        strncpy(g_backup_ips[i], "", 16);
+    }
+
+    for (int i = 0; i < g_backup_count; i++) {
+        g_backup_ss_ids[i] = req->backup_ss_ids[i];
+        g_backup_ports[i] = req->backup_ports[i];
+        strncpy(g_backup_ips[i], req->backup_ips[i], 16);
+        g_backup_ips[i][15] = '\0';
+    }
+    pthread_mutex_unlock(&g_backup_config_mutex);
+
+    if (g_backup_count > 0) {
+        ss_log("HANDLER: Backup topology updated - %d target(s), primary target SS %d at %s:%d",
+               g_backup_count,
+               g_backup_ss_ids[0],
+               g_backup_ips[0],
+               g_backup_ports[0]);
 
         // Trigger immediate full catch-up replication of existing PRIMARY files
         // (Files created before we had a backup would have been skipped.)
@@ -206,10 +297,6 @@ void ss_handle_update_backup(int ns_sock, Req_UpdateBackup* req) {
             ss_log("HANDLER: Catch-up replication scheduling complete (%d primary files queued)", scheduled);
         }
     } else {
-        // No backup assigned
-        g_backup_ip[0] = '\0';
-        g_backup_port = 0;
-        pthread_mutex_unlock(&g_backup_config_mutex);
         ss_log("HANDLER: Backup assignment cleared - no backup assigned");
     }
     

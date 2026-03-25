@@ -22,9 +22,12 @@ typedef struct StorageServer {
     bool is_online;           // true if currently connected
     bool is_syncing;          // true if currently performing recovery sync (blocked)
     time_t last_heartbeat;
+    int distance_to_ns;       // Distance metric relative to Name Server
     
     int file_count;           // Number of files stored on this SS (for load balancing)
-    int backup_ss_id;         // ID of the SS this node BACKS UP (next in circular list)
+    int backup_ss_id;         // Legacy first backup target (for compatibility)
+    int num_backup_servers;   // Number of assigned backup targets
+    int backup_ss_ids[MAX_BACKUP_SERVERS]; // Ordered backup targets
     bool pending_full_sync;   // True if this SS must send a full sync to its backup
     
     struct StorageServer* next; // Points to next in circular linked list
@@ -35,6 +38,7 @@ extern StorageServer* g_ss_list_head;
 extern int g_ss_count;          // Total number of SS nodes (including inactive)
 extern int g_ss_active_count;   // Number of currently online SSs
 extern int g_ss_id_counter;
+extern int g_num_backup_servers; // Configurable replication fan-out
 extern pthread_mutex_t g_ss_list_mutex;
 
 

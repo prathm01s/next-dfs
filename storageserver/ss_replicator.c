@@ -23,15 +23,21 @@ static unsigned _hash_filename(const char* fn) {
 }
 
 static void _do_replication_update(const char* filename) {
-    // FIX: Check if we have a valid backup assigned (with mutex protection)
+    // Snapshot backup targets under lock
     pthread_mutex_lock(&g_backup_config_mutex);
-    int backup_port = g_backup_port;
-    char backup_ip[16];
-    strncpy(backup_ip, g_backup_ip, 16);
-    backup_ip[15] = '\0';
+    int backup_count = g_backup_count;
+    if (backup_count < 0) backup_count = 0;
+    if (backup_count > MAX_BACKUP_SERVERS) backup_count = MAX_BACKUP_SERVERS;
+    int backup_ports[MAX_BACKUP_SERVERS];
+    char backup_ips[MAX_BACKUP_SERVERS][16];
+    for (int i = 0; i < MAX_BACKUP_SERVERS; i++) {
+        backup_ports[i] = g_backup_ports[i];
+        strncpy(backup_ips[i], g_backup_ips[i], 16);
+        backup_ips[i][15] = '\0';
+    }
     pthread_mutex_unlock(&g_backup_config_mutex);
     
-    if (strlen(backup_ip) == 0 || backup_port == 0) {
+    if (backup_count <= 0) {
         ss_log("REPL: No backup assigned, skipping replication for %s", filename);
         return;
     }
@@ -64,25 +70,7 @@ static void _do_replication_update(const char* filename) {
         return;
     }
 
-    int sock = connect_to_server(backup_ip, backup_port); // Remote backup target
-    if (sock < 0) {
-        ss_log("REPL: Could not connect to backup server at %s:%d", backup_ip, backup_port);
-        // Retry logic: requeue up to 5 attempts with simple backoff (handled by worker loop timing)
-        unsigned idx = _hash_filename(filename) % (sizeof(retry_counts)/sizeof(int));
-        if (retry_counts[idx] < 5) {
-            retry_counts[idx]++;
-            ss_log("REPL: Re-queueing %s for retry attempt %d", filename, retry_counts[idx]);
-            repl_queue_push(&g_repl_queue, filename, MSG_S2S_REPLICATE_FILE);
-        } else {
-            ss_log("REPL: Giving up on %s after %d failed attempts", filename, retry_counts[idx]);
-        }
-        close(fd);
-        return;
-    }
-
-    ss_log("REPL: Connected to backup. Replicating update for %s...", filename);
-    
-    // 1. Send header and replication request
+    // 1. Build replication request once
     Req_Replicate req;
     
     // --- FIX 2: Use MAX_FILENAME ---
@@ -100,7 +88,6 @@ static void _do_replication_update(const char* filename) {
         ss_log("FATAL ERROR: File '%s' is being replicated but has NO metadata entry!", filename);
         ss_log("FATAL ERROR: This indicates a serious bug - metadata should be inserted before replication");
         ss_log("FATAL ERROR: Aborting replication for this file to prevent propagating bad data");
-        close(sock);
         close(fd);
         return;
     }
@@ -110,46 +97,85 @@ static void _do_replication_update(const char* filename) {
     free(meta);
     ss_log("REPL: Replicating %s (owner: %s, size: %llu)", filename, req.owner, (unsigned long long)req.file_size);
     
-    send_response(sock, MSG_S2S_REPLICATE_FILE, &req, sizeof(req));
-    
-    // 2. Send file data using sendfile (efficient)
-    off_t offset = 0;
-    ssize_t sent_bytes = sendfile(sock, fd, &offset, file_stat.st_size);
-    
-    if (sent_bytes != file_stat.st_size) {
-        ss_log("REPL: Error replicating file %s. Sent %ld, expected %ld", filename, sent_bytes, file_stat.st_size);
-    } else {
-        ss_log("REPL: Successfully replicated %s (%ld bytes)", filename, sent_bytes);
+    int failed_targets = 0;
+    for (int i = 0; i < backup_count; i++) {
+        if (strlen(backup_ips[i]) == 0 || backup_ports[i] == 0) continue;
+
+        int sock = connect_to_server(backup_ips[i], backup_ports[i]);
+        if (sock < 0) {
+            ss_log("REPL: Could not connect to backup target at %s:%d", backup_ips[i], backup_ports[i]);
+            failed_targets++;
+            continue;
+        }
+
+        ss_log("REPL: Connected to backup target %s:%d. Replicating update for %s...",
+               backup_ips[i], backup_ports[i], filename);
+
+        if (send_response(sock, MSG_S2S_REPLICATE_FILE, &req, sizeof(req)) < 0) {
+            ss_log("REPL: Failed sending replicate header for %s", filename);
+            close(sock);
+            failed_targets++;
+            continue;
+        }
+
+        off_t offset = 0;
+        lseek(fd, 0, SEEK_SET);
+        ssize_t sent_bytes = sendfile(sock, fd, &offset, file_stat.st_size);
+        if (sent_bytes != file_stat.st_size) {
+            ss_log("REPL: Error replicating file %s to %s:%d. Sent %ld, expected %ld",
+                   filename, backup_ips[i], backup_ports[i], sent_bytes, file_stat.st_size);
+            close(sock);
+            failed_targets++;
+            continue;
+        }
+
+        MsgHeader ack_header;
+        if (recv_header(sock, &ack_header) <= 0 || ack_header.type != MSG_S2S_ACK) {
+            ss_log("REPL: Failed ACK for file %s from %s:%d", filename, backup_ips[i], backup_ports[i]);
+            close(sock);
+            failed_targets++;
+            continue;
+        }
+
+        ss_log("REPL: ACK received for file %s from %s:%d", filename, backup_ips[i], backup_ports[i]);
+        close(sock);
     }
-    
-    // 3. Wait for ACK
-    MsgHeader ack_header;
-    if (recv_header(sock, &ack_header) <= 0) {
-        ss_log("REPL: Failed to receive ACK for file %s", filename);
-    } else if (ack_header.type != MSG_S2S_ACK) {
-        ss_log("REPL: Unexpected response type %d for file %s", ack_header.type, filename);
-    } else {
-        ss_log("REPL: ACK received for file %s", filename);
+
+    if (failed_targets > 0) {
+        unsigned idx = _hash_filename(filename) % (sizeof(retry_counts)/sizeof(int));
+        if (retry_counts[idx] < 5) {
+            retry_counts[idx]++;
+            ss_log("REPL: Re-queueing %s for retry attempt %d (%d target failures)",
+                   filename, retry_counts[idx], failed_targets);
+            repl_queue_push(&g_repl_queue, filename, MSG_S2S_REPLICATE_FILE);
+        } else {
+            ss_log("REPL: Giving up on %s after %d failed attempts", filename, retry_counts[idx]);
+        }
     }
-    
+
     close(fd);
-    close(sock);
 }
 
 static void _do_replication_delete(const char* filename) {
-    // FIX: Check if we have a valid backup assigned
-    if (strlen(g_backup_ip) == 0 || g_backup_port == 0) {
+    int backup_count;
+    int backup_ports[MAX_BACKUP_SERVERS];
+    char backup_ips[MAX_BACKUP_SERVERS][16];
+
+    pthread_mutex_lock(&g_backup_config_mutex);
+    backup_count = g_backup_count;
+    if (backup_count < 0) backup_count = 0;
+    if (backup_count > MAX_BACKUP_SERVERS) backup_count = MAX_BACKUP_SERVERS;
+    for (int i = 0; i < MAX_BACKUP_SERVERS; i++) {
+        backup_ports[i] = g_backup_ports[i];
+        strncpy(backup_ips[i], g_backup_ips[i], 16);
+        backup_ips[i][15] = '\0';
+    }
+    pthread_mutex_unlock(&g_backup_config_mutex);
+
+    if (backup_count <= 0) {
         ss_log("REPL: No backup assigned, skipping delete replication for %s", filename);
         return;
     }
-    
-    int sock = connect_to_server(g_backup_ip, g_backup_port); // Remote backup target
-    if (sock < 0) {
-        ss_log("REPL: Could not connect to backup server for DELETE %s", filename);
-        return;
-    }
-
-    ss_log("REPL: Connected to backup. Replicating delete for %s...", filename);
 
     Req_FileOp req;
 
@@ -157,19 +183,33 @@ static void _do_replication_delete(const char* filename) {
     strncpy(req.filename, filename, MAX_FILENAME - 1);
     req.filename[MAX_FILENAME - 1] = '\0';
     
-    send_response(sock, MSG_S2S_DELETE_FILE, &req, sizeof(req));
+    for (int i = 0; i < backup_count; i++) {
+        if (strlen(backup_ips[i]) == 0 || backup_ports[i] == 0) continue;
 
-    // Wait for ACK
-    MsgHeader ack_header;
-    if (recv_header(sock, &ack_header) <= 0) {
-        ss_log("REPL: Failed to receive ACK for delete %s", filename);
-    } else if (ack_header.type != MSG_S2S_ACK) {
-        ss_log("REPL: Unexpected response type %d for delete %s", ack_header.type, filename);
-    } else {
-        ss_log("REPL: Replicated delete for %s", filename);
+        int sock = connect_to_server(backup_ips[i], backup_ports[i]);
+        if (sock < 0) {
+            ss_log("REPL: Could not connect to backup target %s:%d for DELETE %s",
+                   backup_ips[i], backup_ports[i], filename);
+            continue;
+        }
+
+        ss_log("REPL: Connected to backup target %s:%d. Replicating delete for %s...",
+               backup_ips[i], backup_ports[i], filename);
+         if (send_response(sock, MSG_S2S_DELETE_FILE, &req, sizeof(req)) < 0) {
+             ss_log("REPL: Failed sending delete for %s to %s:%d",
+                 filename, backup_ips[i], backup_ports[i]);
+             close(sock);
+             continue;
+         }
+
+        MsgHeader ack_header;
+        if (recv_header(sock, &ack_header) <= 0 || ack_header.type != MSG_S2S_ACK) {
+            ss_log("REPL: Failed ACK for delete %s from %s:%d", filename, backup_ips[i], backup_ports[i]);
+        } else {
+            ss_log("REPL: Replicated delete for %s to %s:%d", filename, backup_ips[i], backup_ports[i]);
+        }
+        close(sock);
     }
-
-    close(sock);
 }
 
 
@@ -229,6 +269,12 @@ void handle_replication_receive(int sock) {
     char filepath[MAX_PATH];
 
     if (header.type == MSG_S2S_REPLICATE_FILE) {
+        if (header.payload_len != sizeof(Req_Replicate)) {
+            ss_log("REPL_IN: Invalid replicate payload length %u (expected %zu)",
+                   header.payload_len, sizeof(Req_Replicate));
+            close(sock);
+            return;
+        }
         Req_Replicate req;
         if (recv_payload(sock, &req, sizeof(req)) <= 0) {
             close(sock);
@@ -263,6 +309,18 @@ void handle_replication_receive(int sock) {
             bytes_received += n;
         }
         fclose(f);
+
+        if (bytes_received != req.file_size) {
+            ss_log("REPL_IN: Incomplete replica for %s (received %llu/%llu). Discarding partial file.",
+                   req.filename,
+                   (unsigned long long)bytes_received,
+                   (unsigned long long)req.file_size);
+            unlink(filepath);
+            pthread_rwlock_unlock(&lock->file_lock);
+            close(sock);
+            return;
+        }
+
         ss_log("REPL_IN: Finished receiving %s", req.filename);
         
         // FIX: Update metadata table with owner info from request
@@ -288,6 +346,12 @@ void handle_replication_receive(int sock) {
         ss_log("REPL_IN: Released write lock for %s", req.filename);
         
     } else if (header.type == MSG_S2S_DELETE_FILE) {
+        if (header.payload_len != sizeof(Req_FileOp)) {
+            ss_log("REPL_IN: Invalid delete payload length %u (expected %zu)",
+                   header.payload_len, sizeof(Req_FileOp));
+            close(sock);
+            return;
+        }
         Req_FileOp req;
         if (recv_payload(sock, &req, sizeof(req)) <= 0) {
             close(sock);
@@ -317,46 +381,4 @@ void handle_replication_receive(int sock) {
     
     send_response(sock, MSG_S2S_ACK, NULL, 0); // Send ACK
     close(sock);
-}
-
-void handle_recovery_sync() {
-    // This SS just came online and must sync from its backup.
-    ss_log("RECOVERY: Starting sync from backup at %s:%d...", g_backup_ip, g_backup_port);
-    
-    // IMPLEMENTATION NOTE:
-    // A full recovery sync implementation would require:
-    // 1. New protocol messages (MSG_S2S_SYNC_REQUEST, MSG_S2S_SYNC_FILE_LIST, etc.)
-    // 2. The backup SS to maintain a list of files it's backing up for this SS
-    // 3. Transfer of all files and their checkpoints
-    // 4. Transfer of undo history if needed
-    //
-    // For a basic implementation, we can:
-    // - Connect to backup SS
-    // - Request a full file list
-    // - Receive each file via replication protocol
-    //
-    // However, without the corresponding receiver implementation on the backup SS,
-    // and without the protocol extensions, this would be incomplete.
-    //
-    // In a production system, the Name Server would coordinate this recovery by:
-    // a) Telling the backup SS to send all replica data to the recovering SS
-    // b) Providing the recovering SS with a manifest of expected files
-    // c) Verifying integrity after transfer
-    
-    int sock = connect_to_server(g_backup_ip, g_backup_port);
-    if (sock < 0) {
-        ss_log("RECOVERY: Failed to connect to backup server. Starting with empty state.");
-        ss_log("RECOVERY: In production, this would be a critical error requiring operator intervention.");
-        return;
-    }
-    
-    // For now, we just log that recovery would happen here
-    ss_log("RECOVERY: Connected to backup server.");
-    ss_log("RECOVERY: Full sync protocol not implemented - would transfer all files here.");
-    ss_log("RECOVERY: Recommendation: Implement MSG_S2S_SYNC_REQUEST protocol or use rsync/similar tool.");
-    
-    close(sock);
-    
-    ss_log("RECOVERY: Partial recovery complete. Server may be missing files from backup.");
-    ss_log("RECOVERY: Consider manual file synchronization or extending the replication protocol.");
 }

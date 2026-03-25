@@ -9,6 +9,8 @@
 #include <poll.h>
 #include <limits.h>
 
+#define NS_MAX_SS_NODES 2048
+
 // Helper: Find SS by ID in circular list
 StorageServer* get_ss_by_id(int id) {
     // Note: Assumes g_ss_list_mutex is HELD
@@ -43,54 +45,180 @@ static StorageServer* get_ss_by_ip(const char* ip, int client_port) {
 static StorageServer* get_prev_ss(StorageServer* ss) {
     // Note: Assumes g_ss_list_mutex is HELD
     if (!g_ss_list_head || !ss) return NULL;
-    if (g_ss_count == 1) return ss; // Only one node, prev is itself
-    
+    if (g_ss_count == 1) return ss;
+
     StorageServer* curr = g_ss_list_head;
     do {
         if (curr->next == ss) return curr;
         curr = curr->next;
     } while (curr != g_ss_list_head);
-    
+
     return NULL;
 }
 
-// Helper: Get the SS that is backing up the given SS
-// In circular backup: if A backs up B, then B backs up C, etc.
-// So "who backs up A" = the next SS in the circle
+// Helper: Return an online SS that currently stores backups for the given SS.
 static StorageServer* get_ss_backing_up(StorageServer* ss) {
     // Note: Assumes g_ss_list_mutex is HELD
-    if (!ss || g_ss_count < 2) return NULL;
-    return ss->next;  // In circular backup, next SS is the one that backs up this SS
+    if (!ss || !g_ss_list_head) return NULL;
+
+    StorageServer* curr = g_ss_list_head;
+    do {
+        if (curr != ss && curr->is_online) {
+            for (int i = 0; i < curr->num_backup_servers; i++) {
+                if (curr->backup_ss_ids[i] == ss->ss_id) {
+                    return curr;
+                }
+            }
+        }
+        curr = curr->next;
+    } while (curr != g_ss_list_head);
+
+    return NULL;
 }
 
-// Helper: Update backup assignments for all SSs (each backs up prev in circular list)
+// Distance-aware multi-backup planner.
+// Graph model: complete graph on SS nodes, edge(i,j)=|dist_i-dist_j|+1.
+// We run Dijkstra from each source SS and choose num_backup_servers targets.
+// Selection policy: nearest first, then progressively farther nodes (spread) when possible.
 static void recompute_backup_assignments_locked() {
     // Note: Assumes g_ss_list_mutex is HELD
     if (!g_ss_list_head) return;
 
-    if (g_ss_count == 1) {
-        // Single SS: no backup (or backs up itself - you can choose)
-        if (g_ss_list_head->backup_ss_id != -1) {
-            g_ss_list_head->pending_full_sync = false;
+    StorageServer* nodes[NS_MAX_SS_NODES];
+    int n = 0;
+
+    StorageServer* curr = g_ss_list_head;
+    do {
+        if (n >= NS_MAX_SS_NODES) {
+            fprintf(stderr, "NS: Too many storage servers (%d+). Skipping topology recompute to avoid truncation.\n",
+                    NS_MAX_SS_NODES);
+            return;
         }
-        g_ss_list_head->backup_ss_id = -1;
+        nodes[n++] = curr;
+        curr = curr->next;
+    } while (curr != g_ss_list_head);
+
+    if (n == 0) return;
+
+    if (n <= 1) {
+        nodes[0]->backup_ss_id = -1;
+        nodes[0]->num_backup_servers = 0;
+        nodes[0]->pending_full_sync = false;
         printf("NS: Single SS - no backup assignment\n");
         return;
     }
 
-    StorageServer* curr = g_ss_list_head;
-    do {
-        StorageServer* prev = get_prev_ss(curr);
-        if (prev) {
-            int new_backup = prev->ss_id;
-            if (curr->backup_ss_id != new_backup) {
-                curr->pending_full_sync = true;
-            }
-            curr->backup_ss_id = new_backup;
-            printf("NS: SS %d backs up SS %d\n", curr->ss_id, prev->ss_id);
+    int requested = g_num_backup_servers;
+    if (requested < 0) requested = 0;
+    if (requested > MAX_BACKUP_SERVERS) requested = MAX_BACKUP_SERVERS;
+
+    for (int i = 0; i < n; i++) {
+        long dist[NS_MAX_SS_NODES];
+        bool used[NS_MAX_SS_NODES];
+        for (int k = 0; k < n; k++) {
+            dist[k] = LONG_MAX / 4;
+            used[k] = false;
         }
-        curr = curr->next;
-    } while (curr != g_ss_list_head);
+        dist[i] = 0;
+
+        for (int iter = 0; iter < n; iter++) {
+            int u = -1;
+            long best = LONG_MAX / 4;
+            for (int k = 0; k < n; k++) {
+                if (!used[k] && dist[k] < best) {
+                    best = dist[k];
+                    u = k;
+                }
+            }
+            if (u == -1) break;
+            used[u] = true;
+
+            for (int v = 0; v < n; v++) {
+                if (v == u) continue;
+                long weight = labs((long)nodes[u]->distance_to_ns - (long)nodes[v]->distance_to_ns) + 1;
+                if (dist[u] + weight < dist[v]) {
+                    dist[v] = dist[u] + weight;
+                }
+            }
+        }
+
+        int order[NS_MAX_SS_NODES];
+        int m = 0;
+        for (int k = 0; k < n; k++) {
+            if (k != i) order[m++] = k;
+        }
+
+        for (int a = 0; a < m; a++) {
+            for (int b = a + 1; b < m; b++) {
+                if (dist[order[b]] < dist[order[a]]) {
+                    int tmp = order[a];
+                    order[a] = order[b];
+                    order[b] = tmp;
+                }
+            }
+        }
+
+        int target_count = requested;
+        if (target_count > m) target_count = m;
+
+        int new_ids[MAX_BACKUP_SERVERS];
+        int new_count = 0;
+        bool taken[NS_MAX_SS_NODES];
+        for (int t = 0; t < n; t++) taken[t] = false;
+
+        const long spread_gap = 5;
+
+        if (target_count > 0 && m > 0) {
+            int nearest = order[0];
+            new_ids[new_count++] = nodes[nearest]->ss_id;
+            taken[nearest] = true;
+            long last_dist = dist[nearest];
+
+            for (int c = 1; c < m && new_count < target_count; c++) {
+                int idx = order[c];
+                if (taken[idx]) continue;
+                if (dist[idx] >= last_dist + spread_gap) {
+                    new_ids[new_count++] = nodes[idx]->ss_id;
+                    taken[idx] = true;
+                    last_dist = dist[idx];
+                }
+            }
+
+            for (int c = 1; c < m && new_count < target_count; c++) {
+                int idx = order[c];
+                if (taken[idx]) continue;
+                new_ids[new_count++] = nodes[idx]->ss_id;
+                taken[idx] = true;
+            }
+        }
+
+        bool changed = false;
+        if (nodes[i]->num_backup_servers != new_count) changed = true;
+        if (!changed) {
+            for (int c = 0; c < new_count; c++) {
+                if (nodes[i]->backup_ss_ids[c] != new_ids[c]) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        nodes[i]->num_backup_servers = new_count;
+        for (int c = 0; c < MAX_BACKUP_SERVERS; c++) {
+            nodes[i]->backup_ss_ids[c] = (c < new_count) ? new_ids[c] : -1;
+        }
+        nodes[i]->backup_ss_id = (new_count > 0) ? new_ids[0] : -1;
+        if (changed) {
+            nodes[i]->pending_full_sync = true;
+        }
+
+        printf("NS: SS %d backup targets:", nodes[i]->ss_id);
+        for (int c = 0; c < new_count; c++) {
+            printf(" %d", new_ids[c]);
+        }
+        if (new_count == 0) printf(" none");
+        printf("\n");
+    }
 }
 
 static void notify_backup_assignments_locked(StorageServer* skip_ss) {
@@ -108,45 +236,83 @@ static void notify_backup_assignments_locked(StorageServer* skip_ss) {
         }
 
         if (curr->is_online && !curr->is_syncing) {
-            // Build update message
             Req_UpdateBackup update;
-            update.backup_ss_id = curr->backup_ss_id;
+            memset(&update, 0, sizeof(update));
+            update.num_backup_servers = curr->num_backup_servers;
+            update.backup_ss_id = (curr->num_backup_servers > 0) ? curr->backup_ss_ids[0] : -1;
 
-            if (curr->backup_ss_id != -1) {
-                StorageServer* backup_ss = get_ss_by_id(curr->backup_ss_id);
+            for (int i = 0; i < MAX_BACKUP_SERVERS; i++) {
+                update.backup_ss_ids[i] = -1;
+                update.backup_ports[i] = 0;
+                strncpy(update.backup_ips[i], "", 16);
+            }
+
+            for (int i = 0; i < curr->num_backup_servers && i < MAX_BACKUP_SERVERS; i++) {
+                int target_id = curr->backup_ss_ids[i];
+                StorageServer* backup_ss = get_ss_by_id(target_id);
+                update.backup_ss_ids[i] = target_id;
                 if (backup_ss) {
-                    strncpy(update.backup_ip, backup_ss->ip, 16);
-                    update.backup_port = backup_ss->backup_port;
-                } else {
-                    // Shouldn't happen, but handle gracefully
-                    strncpy(update.backup_ip, "", 16);
-                    update.backup_port = 0;
+                    strncpy(update.backup_ips[i], backup_ss->ip, 16);
+                    update.backup_ports[i] = backup_ss->backup_port;
+                }
+            }
+
+            if (update.backup_ss_id != -1) {
+                StorageServer* first_backup = get_ss_by_id(update.backup_ss_id);
+                if (first_backup) {
+                    strncpy(update.backup_ip, first_backup->ip, 16);
+                    update.backup_port = first_backup->backup_port;
                 }
             } else {
                 strncpy(update.backup_ip, "", 16);
                 update.backup_port = 0;
             }
 
-            // Send update asynchronously (don't block)
-            printf("NS: Notifying SS %d about backup assignment change (backup_ss_id=%d)\n",
-                   curr->ss_id, curr->backup_ss_id);
-            send_response(curr->sock_fd, MSG_N2S_UPDATE_BACKUP, &update, sizeof(update));
+                 printf("NS: Notifying SS %d about backup topology change (%d targets)\n",
+                     curr->ss_id, update.num_backup_servers);
+                 if (send_response(curr->sock_fd, MSG_N2S_UPDATE_BACKUP, &update, sizeof(update)) < 0) {
+                  fprintf(stderr, "NS: Failed to notify SS %d about backup topology change\n", curr->ss_id);
+                 }
         }
 
         if (curr->pending_full_sync) {
-            if (curr->backup_ss_id == -1) {
+            if (curr->num_backup_servers == 0) {
                 curr->pending_full_sync = false;
             } else if (curr->is_online && !curr->is_syncing) {
-                StorageServer* backup_ss = get_ss_by_id(curr->backup_ss_id);
-                if (backup_ss && backup_ss->is_online) {
-                    Req_ReReplicate re_repl;
-                    re_repl.backup_ss_id = backup_ss->ss_id;
-                    strncpy(re_repl.backup_ip, backup_ss->ip, 16);
-                    re_repl.backup_port = backup_ss->backup_port;
-                    printf("NS: Requesting full re-replication from SS %d to backup SS %d\n",
-                           curr->ss_id, backup_ss->ss_id);
-                    send_response(curr->sock_fd, MSG_N2S_RE_REPLICATE_ALL, &re_repl, sizeof(re_repl));
-                    curr->pending_full_sync = false;
+                Req_ReReplicate re_repl;
+                memset(&re_repl, 0, sizeof(re_repl));
+                re_repl.num_backup_servers = 0;
+                re_repl.backup_ss_id = -1;
+
+                for (int i = 0; i < MAX_BACKUP_SERVERS; i++) {
+                    re_repl.backup_ss_ids[i] = -1;
+                    re_repl.backup_ports[i] = 0;
+                    strncpy(re_repl.backup_ips[i], "", 16);
+                }
+
+                for (int i = 0; i < curr->num_backup_servers && i < MAX_BACKUP_SERVERS; i++) {
+                    StorageServer* backup_ss = get_ss_by_id(curr->backup_ss_ids[i]);
+                    if (backup_ss && backup_ss->is_online) {
+                        int pos = re_repl.num_backup_servers++;
+                        re_repl.backup_ss_ids[pos] = backup_ss->ss_id;
+                        strncpy(re_repl.backup_ips[pos], backup_ss->ip, 16);
+                        re_repl.backup_ports[pos] = backup_ss->backup_port;
+                    }
+                }
+
+                if (re_repl.num_backup_servers > 0) {
+                    re_repl.backup_ss_id = re_repl.backup_ss_ids[0];
+                    strncpy(re_repl.backup_ip, re_repl.backup_ips[0], 16);
+                    re_repl.backup_port = re_repl.backup_ports[0];
+
+                    printf("NS: Requesting full re-replication from SS %d to %d backup targets\n",
+                           curr->ss_id, re_repl.num_backup_servers);
+                    if (send_response(curr->sock_fd, MSG_N2S_RE_REPLICATE_ALL, &re_repl, sizeof(re_repl)) >= 0) {
+                        curr->pending_full_sync = false;
+                    } else {
+                        fprintf(stderr, "NS: Failed sending re-replication request to SS %d (will retry later)\n",
+                                curr->ss_id);
+                    }
                 }
             }
         }
@@ -202,7 +368,8 @@ void* ss_handler_thread(void* arg) {
         ss_node->sock_fd = ss_sock;
         ss_node->client_port = reg_payload.client_port;
         ss_node->backup_port = reg_payload.backup_port;  // Update replication port
-    ss_node->pending_full_sync = false;
+        ss_node->distance_to_ns = reg_payload.distance_to_ns;
+        ss_node->pending_full_sync = false;
         g_ss_active_count++;
         
     } else {
@@ -223,9 +390,14 @@ void* ss_handler_thread(void* arg) {
         ss_node->is_online = true;
         ss_node->is_syncing = false;
         ss_node->last_heartbeat = time(NULL);
+        ss_node->distance_to_ns = reg_payload.distance_to_ns;
         ss_node->file_count = 0;
         ss_node->backup_ss_id = -1;
-    ss_node->pending_full_sync = false;
+        ss_node->num_backup_servers = 0;
+        for (int i = 0; i < MAX_BACKUP_SERVERS; i++) {
+            ss_node->backup_ss_ids[i] = -1;
+        }
+        ss_node->pending_full_sync = false;
         
         // NOTE: Don't add to linked list yet - wait until file list is successfully received
     }
@@ -278,7 +450,7 @@ void* ss_handler_thread(void* arg) {
             // File already exists in file map
             if (existing->primary_ss_id == ss_node->ss_id) {
                 // This SS is the designated primary
-                int backup_ss_id = ss_node->backup_ss_id;
+                int backup_ss_id = (ss_node->num_backup_servers > 0) ? ss_node->backup_ss_ids[0] : -1;
                 
                 // CRITICAL FIX: On recovery, preserve the existing owner if meta.owner is "unknown"
                 const char* owner_to_use = existing->owner;  // Use existing owner by default
@@ -307,7 +479,7 @@ void* ss_handler_thread(void* arg) {
             }
         } else {
             // New file not in file map - add it with this SS as primary
-            int backup_ss_id = ss_node->backup_ss_id;
+            int backup_ss_id = (ss_node->num_backup_servers > 0) ? ss_node->backup_ss_ids[0] : -1;
             
             // CRITICAL FIX: Don't add files with owner="unknown" to file map!
             if (strcmp(meta.owner, "unknown") == 0 || strlen(meta.owner) == 0) {
@@ -377,15 +549,17 @@ void* ss_handler_thread(void* arg) {
     
     // 3. Send ACK with backup assignment info
     Res_SSRegisterAck ack;
+    memset(&ack, 0, sizeof(ack));
     ack.new_ss_id = ss_node->ss_id;
     ack.must_recover = is_recovery;
-    ack.backup_of_ss_id = ss_node->backup_ss_id;
+    ack.backup_of_ss_id = (ss_node->num_backup_servers > 0) ? ss_node->backup_ss_ids[0] : -1;
+    ack.num_backup_servers = ss_node->num_backup_servers;
     
     // Provide the SS where THIS SS should send replications TO
     // This is the SS that this SS backs up (ss_node->backup_ss_id)
     pthread_mutex_lock(&g_ss_list_mutex);
-    if (ss_node->backup_ss_id != -1) {
-        StorageServer* replication_target = get_ss_by_id(ss_node->backup_ss_id);
+    if (ss_node->num_backup_servers > 0) {
+        StorageServer* replication_target = get_ss_by_id(ss_node->backup_ss_ids[0]);
         if (replication_target) {
             strncpy(ack.backup_ss_ip, replication_target->ip, 16);
             ack.backup_ss_port = replication_target->backup_port;
@@ -400,6 +574,21 @@ void* ss_handler_thread(void* arg) {
         strncpy(ack.backup_ss_ip, "", 16);
         ack.backup_ss_port = 0;
         printf("NS: SS %d has no replication target assigned\n", ss_node->ss_id);
+    }
+
+    for (int i = 0; i < MAX_BACKUP_SERVERS; i++) {
+        ack.backup_ss_ids[i] = -1;
+        ack.backup_ss_ports[i] = 0;
+        strncpy(ack.backup_ss_ips[i], "", 16);
+    }
+    for (int i = 0; i < ss_node->num_backup_servers && i < MAX_BACKUP_SERVERS; i++) {
+        int backup_id = ss_node->backup_ss_ids[i];
+        StorageServer* backup = get_ss_by_id(backup_id);
+        ack.backup_ss_ids[i] = backup_id;
+        if (backup) {
+            strncpy(ack.backup_ss_ips[i], backup->ip, 16);
+            ack.backup_ss_ports[i] = backup->backup_port;
+        }
     }
     pthread_mutex_unlock(&g_ss_list_mutex);
     
@@ -470,14 +659,27 @@ void* ss_handler_thread(void* arg) {
         }
     }
     
-    // 5. Check if this reconnecting SS is a BACKUP for another SS
-    // If so, trigger re-replication from primary to this backup
-    // Only do this if we didn't already do primary recovery above
-    if (is_recovery && !(ss_node->backup_ss_id != -1)) {
+    // 5. Check if this reconnecting SS is a BACKUP target for any primary.
+    // If yes, trigger re-replication from that primary to this backup.
+    if (is_recovery) {
         pthread_mutex_lock(&g_ss_list_mutex);
-        
-        // Find the primary SS that this SS backs up (next SS in circular list)
-        StorageServer* primary_ss = ss_node->next;
+
+        StorageServer* primary_ss = NULL;
+        if (g_ss_list_head) {
+            StorageServer* probe = g_ss_list_head;
+            do {
+                if (probe != ss_node && probe->is_online) {
+                    for (int i = 0; i < probe->num_backup_servers; i++) {
+                        if (probe->backup_ss_ids[i] == ss_node->ss_id) {
+                            primary_ss = probe;
+                            break;
+                        }
+                    }
+                }
+                if (primary_ss) break;
+                probe = probe->next;
+            } while (probe != g_ss_list_head);
+        }
         
         if (primary_ss && primary_ss != ss_node && primary_ss->is_online) {
             printf("NS: SS %d is backup for SS %d. Initiating re-replication.\n", 
@@ -492,7 +694,16 @@ void* ss_handler_thread(void* arg) {
             Req_ReReplicate re_repl;
             re_repl.backup_ss_id = ss_node->ss_id;
             strncpy(re_repl.backup_ip, ss_node->ip, 16);
-            re_repl.backup_port = ss_node->client_port;
+            re_repl.backup_port = ss_node->backup_port;
+            re_repl.num_backup_servers = 1;
+            for (int i = 0; i < MAX_BACKUP_SERVERS; i++) {
+                re_repl.backup_ss_ids[i] = -1;
+                re_repl.backup_ports[i] = 0;
+                strncpy(re_repl.backup_ips[i], "", 16);
+            }
+            re_repl.backup_ss_ids[0] = ss_node->ss_id;
+            strncpy(re_repl.backup_ips[0], ss_node->ip, 16);
+            re_repl.backup_ports[0] = ss_node->backup_port;
             send_response(primary_ss->sock_fd, MSG_N2S_RE_REPLICATE_ALL, &re_repl, sizeof(re_repl));
             
             // Wait for ACK from primary
@@ -606,6 +817,17 @@ void check_ss_heartbeats() {
     pthread_mutex_unlock(&g_ss_list_mutex);
 }
 
+static StorageServer* find_online_backup_for_primary_locked(StorageServer* primary_ss) {
+    if (!primary_ss) return NULL;
+    for (int i = 0; i < primary_ss->num_backup_servers; i++) {
+        StorageServer* backup = get_ss_by_id(primary_ss->backup_ss_ids[i]);
+        if (backup && backup->is_online) {
+            return backup;
+        }
+    }
+    return NULL;
+}
+
 StorageServer* find_ss_for_file(const char* owner, const char* filename) {
     StorageServer* primary_ss = NULL;
     StorageServer* backup_ss = NULL;
@@ -631,7 +853,6 @@ StorageServer* find_ss_for_file(const char* owner, const char* filename) {
     }
     
     int primary_ss_id = file_node->primary_ss_id;
-    int backup_ss_id = file_node->backup_ss_id;
     
     // 3. Find the primary SS by ID
     pthread_mutex_lock(&g_ss_list_mutex);
@@ -647,15 +868,13 @@ StorageServer* find_ss_for_file(const char* owner, const char* filename) {
         return primary_ss;
     }
     
-    // 4. Primary is down. Try backup.
-    if (backup_ss_id != -1) {
-        backup_ss = get_ss_by_id(backup_ss_id);
-        if (backup_ss && backup_ss->is_online) {
-            fprintf(stderr, "SS: Primary %d for '%s:%s' is down. Using backup %d.\n",
-                    primary_ss_id, owner, filename, backup_ss_id);
-            pthread_mutex_unlock(&g_ss_list_mutex);
-            return backup_ss;
-        }
+    // 4. Primary is down. Try assigned backups in order.
+    backup_ss = find_online_backup_for_primary_locked(primary_ss);
+    if (backup_ss) {
+        fprintf(stderr, "SS: Primary %d for '%s:%s' is down. Using backup %d.\n",
+                primary_ss_id, owner, filename, backup_ss->ss_id);
+        pthread_mutex_unlock(&g_ss_list_mutex);
+        return backup_ss;
     }
     
     // 5. Both are down
@@ -676,7 +895,6 @@ StorageServer* find_ss_for_checkpoint(const char* owner, const char* filename) {
     }
     
     int primary_ss_id = file_node->primary_ss_id;
-    int backup_ss_id = file_node->backup_ss_id;
     
     // 2. Try primary SS first
     pthread_mutex_lock(&g_ss_list_mutex);
@@ -688,15 +906,11 @@ StorageServer* find_ss_for_checkpoint(const char* owner, const char* filename) {
         return primary_ss;
     }
     
-    // 3. Primary is down, try backup SS
-    StorageServer* backup_ss = NULL;
-    if (backup_ss_id != -1) {
-        backup_ss = get_ss_by_id(backup_ss_id);
-        if (backup_ss && backup_ss->is_online) {
-            pthread_mutex_unlock(&g_ss_list_mutex);
-            // Backup is online - checkpoints may have been created there
-            return backup_ss;
-        }
+    // 3. Primary is down, try assigned backups in order
+    StorageServer* backup_ss = find_online_backup_for_primary_locked(primary_ss);
+    if (backup_ss) {
+        pthread_mutex_unlock(&g_ss_list_mutex);
+        return backup_ss;
     }
     
     // 4. Both are down
@@ -1020,4 +1234,69 @@ char* format_file_list(UserHashTable* access_table, const char* username, const 
     file_map_table_iterate(g_file_map_table, format_file_list_callback, &ctx);
     
     return buffer;
+}
+
+int get_backup_targets_for_ss(int primary_ss_id, int* out_ids, int max_ids) {
+    if (!out_ids || max_ids <= 0) return 0;
+
+    int copied = 0;
+    pthread_mutex_lock(&g_ss_list_mutex);
+    StorageServer* primary = get_ss_by_id(primary_ss_id);
+    if (primary) {
+        for (int i = 0; i < primary->num_backup_servers && copied < max_ids; i++) {
+            int id = primary->backup_ss_ids[i];
+            if (id <= 0) continue;
+            bool dup = false;
+            for (int j = 0; j < copied; j++) {
+                if (out_ids[j] == id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                out_ids[copied++] = id;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_ss_list_mutex);
+    return copied;
+}
+
+int reset_backup_topology(int new_num_backup_servers, char* status_buf, size_t status_buf_len) {
+    if (new_num_backup_servers < 0 || new_num_backup_servers > MAX_BACKUP_SERVERS) {
+        if (status_buf && status_buf_len > 0) {
+            snprintf(status_buf, status_buf_len,
+                     "Invalid numBackupServers=%d. Allowed range: 0-%d",
+                     new_num_backup_servers, MAX_BACKUP_SERVERS);
+        }
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_ss_list_mutex);
+    g_num_backup_servers = new_num_backup_servers;
+    int applied_num_backup_servers = g_num_backup_servers;
+
+    recompute_backup_assignments_locked();
+
+    StorageServer* curr = g_ss_list_head;
+    if (curr) {
+        do {
+            curr->pending_full_sync = true;
+            curr = curr->next;
+        } while (curr != g_ss_list_head);
+    }
+
+    notify_backup_assignments_locked(NULL);
+
+    int total = g_ss_count;
+    int active = g_ss_active_count;
+    pthread_mutex_unlock(&g_ss_list_mutex);
+
+    if (status_buf && status_buf_len > 0) {
+        snprintf(status_buf, status_buf_len,
+                 "Topology reset complete: numBackupServers=%d, totalSS=%d, activeSS=%d. Full redistribution and re-sync initiated.",
+                 applied_num_backup_servers, total, active);
+    }
+
+    return 0;
 }

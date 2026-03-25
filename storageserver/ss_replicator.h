@@ -18,7 +18,4 @@ void repl_shutdown_worker();
 // Function to handle an incoming connection from another SS (for receiving replicas)
 void handle_replication_receive(int sock);
 
-// Function to sync all data from our backup (on recovery)
-void handle_recovery_sync();
-
 #endif // SS_REPLICATOR_H

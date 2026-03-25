@@ -12,6 +12,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/sendfile.h>
+#include <sys/socket.h>
 #include <fcntl.h>
 #include <time.h>
 
@@ -19,6 +20,42 @@
 #ifndef DT_REG
 #define DT_REG 8
 #endif
+
+static int send_all_bytes(int sock, const void* buffer, size_t len) {
+    const char* ptr = (const char*)buffer;
+    size_t total = 0;
+    while (total < len) {
+        ssize_t sent = send(sock, ptr + total, len - total, 0);
+        if (sent <= 0) {
+            return -1;
+        }
+        total += (size_t)sent;
+    }
+    return 0;
+}
+
+static int recv_all_bytes(int sock, void* buffer, size_t len) {
+    char* ptr = (char*)buffer;
+    size_t total = 0;
+    while (total < len) {
+        ssize_t n = recv(sock, ptr + total, len - total, 0);
+        if (n <= 0) {
+            return -1;
+        }
+        total += (size_t)n;
+    }
+    return 0;
+}
+
+static FileMetadata* find_meta_for_file(FileMetadata* metas, uint32_t count, const char* filename) {
+    if (!metas || !filename) return NULL;
+    for (uint32_t i = 0; i < count; i++) {
+        if (strncmp(metas[i].filename, filename, MAX_FILENAME) == 0) {
+            return &metas[i];
+        }
+    }
+    return NULL;
+}
 
 // ===================================================================
 // RECOVERY SYNC HANDLERS
@@ -83,14 +120,7 @@ void ss_handle_sync_from_backup(int ns_sock, Req_SyncFromBackup* req) {
     }
     rewinddir(dir);
     
-    ss_log("RECOVERY: Sending %u files to primary SS", file_count);
-    
-    // Send file list
-    Req_FileList file_list;
-    file_list.file_count = file_count;
-    send_response(target_sock, MSG_S2S_FILE_LIST, &file_list, sizeof(file_list));
-    
-    // Send each file's metadata
+    // Build metadata list for all files that actually have metadata.
     rewinddir(dir);
     FileMetadata* metas = (FileMetadata*)malloc(file_count * sizeof(FileMetadata));
     if (!metas && file_count > 0) {
@@ -115,8 +145,10 @@ void ss_handle_sync_from_backup(int ns_sock, Req_SyncFromBackup* req) {
         }
         
         // Copy fields from node to FileMetadata
-        strncpy(metas[idx].filename, node->filename, MAX_FILENAME);
-        strncpy(metas[idx].owner, node->owner, MAX_USERNAME);
+        strncpy(metas[idx].filename, node->filename, MAX_FILENAME - 1);
+        metas[idx].filename[MAX_FILENAME - 1] = '\0';
+        strncpy(metas[idx].owner, node->owner, MAX_USERNAME - 1);
+        metas[idx].owner[MAX_USERNAME - 1] = '\0';
         metas[idx].size_bytes = node->file_size;
         metas[idx].word_count = node->word_count;
         metas[idx].char_count = node->char_count;
@@ -124,10 +156,31 @@ void ss_handle_sync_from_backup(int ns_sock, Req_SyncFromBackup* req) {
         
         idx++;
     }
+
+    // Reconcile file_count with what we can actually describe/send.
+    file_count = (uint32_t)idx;
+    ss_log("RECOVERY: Sending %u files to primary SS", file_count);
+
+    // Send file list
+    Req_FileList file_list;
+    file_list.file_count = file_count;
+    if (send_response(target_sock, MSG_S2S_FILE_LIST, &file_list, sizeof(file_list)) < 0) {
+        ss_log("RECOVERY: Failed to send FILE_LIST header");
+        closedir(dir);
+        free(metas);
+        close(target_sock);
+        return;
+    }
     
     // Send all metadata
     if (file_count > 0) {
-        send(target_sock, metas, file_count * sizeof(FileMetadata), 0);
+        if (send_all_bytes(target_sock, metas, file_count * sizeof(FileMetadata)) < 0) {
+            ss_log("RECOVERY: Failed to send metadata list");
+            closedir(dir);
+            free(metas);
+            close(target_sock);
+            return;
+        }
     }
     
     // Now send each file
@@ -260,11 +313,23 @@ void ss_handle_re_replicate_all(int ns_sock, Req_ReReplicate* req) {
     
     // Note: No ACK sent - NS uses persistent socket for one-way notifications
     
-    // Update backup target (same as MSG_N2S_UPDATE_BACKUP does) - with mutex protection
+    // Update backup targets (same as MSG_N2S_UPDATE_BACKUP does) - with mutex protection
     pthread_mutex_lock(&g_backup_config_mutex);
-    strncpy(g_backup_ip, req->backup_ip, sizeof(g_backup_ip));
-    g_backup_ip[15] = '\0';
-    g_backup_port = req->backup_port;
+    g_backup_count = req->num_backup_servers;
+    if (g_backup_count < 0) g_backup_count = 0;
+    if (g_backup_count > MAX_BACKUP_SERVERS) g_backup_count = MAX_BACKUP_SERVERS;
+
+    for (int i = 0; i < MAX_BACKUP_SERVERS; i++) {
+        g_backup_ss_ids[i] = -1;
+        g_backup_ports[i] = 0;
+        strncpy(g_backup_ips[i], "", 16);
+    }
+    for (int i = 0; i < g_backup_count; i++) {
+        g_backup_ss_ids[i] = req->backup_ss_ids[i];
+        g_backup_ports[i] = req->backup_ports[i];
+        strncpy(g_backup_ips[i], req->backup_ips[i], 16);
+        g_backup_ips[i][15] = '\0';
+    }
     pthread_mutex_unlock(&g_backup_config_mutex);
     
     ss_log("RECOVERY: Initiating immediate re-replication for existing primary files");
@@ -369,15 +434,30 @@ void ss_handle_recovery_connection(int sock, Req_StartRecovery* start_req) {
     
     // Receive file list
     MsgHeader header;
-    recv_header(sock, &header);
+    if (recv_header(sock, &header) <= 0) {
+        ss_log("RECOVERY: Failed to receive FILE_LIST header");
+        close(sock);
+        return;
+    }
+
     if (header.type != MSG_S2S_FILE_LIST) {
         ss_log("RECOVERY: Expected FILE_LIST, got %d", header.type);
         close(sock);
         return;
     }
+
+    if (header.payload_len != sizeof(Req_FileList)) {
+        ss_log("RECOVERY: Invalid FILE_LIST payload size %u", header.payload_len);
+        close(sock);
+        return;
+    }
     
     Req_FileList file_list;
-    recv_payload(sock, &file_list, header.payload_len);
+    if (recv_payload(sock, &file_list, sizeof(file_list)) <= 0) {
+        ss_log("RECOVERY: Failed to receive FILE_LIST payload");
+        close(sock);
+        return;
+    }
     ss_log("RECOVERY: Will receive %u files", file_list.file_count);
     
     // Receive metadata for all files
@@ -389,13 +469,21 @@ void ss_handle_recovery_connection(int sock, Req_StartRecovery* start_req) {
         return;
     }
     if (file_list.file_count > 0) {
-        recv(sock, metas, file_list.file_count * sizeof(FileMetadata), MSG_WAITALL);
+        if (recv_all_bytes(sock, metas, file_list.file_count * sizeof(FileMetadata)) < 0) {
+            ss_log("RECOVERY: Failed to receive metadata array");
+            free(metas);
+            close(sock);
+            return;
+        }
     }
     
     // Receive each file
     uint32_t files_received = 0;
     while (files_received < file_list.file_count) {
-        recv_header(sock, &header);
+        if (recv_header(sock, &header) <= 0) {
+            ss_log("RECOVERY: Failed to receive next recovery message header");
+            break;
+        }
         
         if (header.type == MSG_S2S_RECOVERY_COMPLETE) {
             ss_log("RECOVERY: Received completion signal");
@@ -407,8 +495,16 @@ void ss_handle_recovery_connection(int sock, Req_StartRecovery* start_req) {
             break;
         }
         
+        if (header.payload_len != sizeof(Req_Replicate)) {
+            ss_log("RECOVERY: Invalid REPLICATE_FILE payload size %u", header.payload_len);
+            break;
+        }
+
         Req_Replicate req;
-        recv_payload(sock, &req, header.payload_len);
+        if (recv_payload(sock, &req, sizeof(req)) <= 0) {
+            ss_log("RECOVERY: Failed to receive REPLICATE_FILE payload");
+            break;
+        }
         
         // FINE-GRAINED FIX: Acquire write lock for THIS specific file
         // Other files can still be accessed normally during recovery
@@ -449,22 +545,40 @@ void ss_handle_recovery_connection(int sock, Req_StartRecovery* start_req) {
             received += n;
         }
         fclose(f);
+
+        if (received != req.file_size) {
+            ss_log("RECOVERY: Incomplete transfer for %s (%llu/%llu). Discarding partial file.",
+                   req.filename,
+                   (unsigned long long)received,
+                   (unsigned long long)req.file_size);
+            unlink(filepath);
+            pthread_rwlock_unlock(&file_lock->file_lock);
+            break;
+        }
         
-        // FIX: Update our metadata table
+        // Update metadata using manifest match (fallback to request fields)
         // If is_primary_recovery=true: WE are the primary recovering from backup, files are PRIMARY (is_backup=false)
         // If is_primary_recovery=false: WE are the backup recovering from primary, files are BACKUPS (is_backup=true)
-        FileMetadata* meta = &metas[files_received];
+        FileMetadata* meta = find_meta_for_file(metas, file_list.file_count, req.filename);
         time_t now = time(NULL);
         bool is_backup_file = !start_req->is_primary_recovery;  // Opposite of is_primary_recovery flag
-        metadata_table_insert(g_metadata_table, meta->filename, meta->owner,
-                              meta->size_bytes, meta->word_count, meta->char_count,
+        const char* owner = (meta && meta->owner[0]) ? meta->owner : req.owner;
+        const char* fname = (meta && meta->filename[0]) ? meta->filename : req.filename;
+        uint64_t size_bytes = (meta) ? meta->size_bytes : req.file_size;
+        uint32_t word_count = (meta) ? meta->word_count : 0;
+        uint32_t char_count = (meta) ? meta->char_count : 0;
+        metadata_table_insert(g_metadata_table, fname, owner,
+                              size_bytes, word_count, char_count,
                               now, now, is_backup_file);
         
         // Release lock for this file
         pthread_rwlock_unlock(&file_lock->file_lock);
         ss_log("RECOVERY: Released write lock for %s", req.filename);
         
-        send_response(sock, MSG_S2S_ACK, NULL, 0);
+        if (send_response(sock, MSG_S2S_ACK, NULL, 0) < 0) {
+            ss_log("RECOVERY: Failed to send ACK for %s", req.filename);
+            break;
+        }
         files_received++;
         
         ss_log("RECOVERY: Received file %u/%u: %s (%llu bytes)",

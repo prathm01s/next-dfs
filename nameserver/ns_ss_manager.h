@@ -3,6 +3,7 @@
 
 #include "ns_globals.h"
 #include <arpa/inet.h>
+#include <stddef.h>
 
 // Arg for the SS handler thread
 typedef struct {
@@ -28,6 +29,12 @@ StorageServer* find_ss_for_checkpoint(const char* owner, const char* filename);
 
 // Finds the primary SS where a new file should be created
 StorageServer* get_ss_for_new_file(const char* filename);
+
+// Returns assigned backup targets for a primary SS (IDs). Returns count copied.
+int get_backup_targets_for_ss(int primary_ss_id, int* out_ids, int max_ids);
+
+// Heavy operation: resets backup topology and updates number of backups.
+int reset_backup_topology(int new_num_backup_servers, char* status_buf, size_t status_buf_len);
 
 // Requests fresh metadata from SS and updates hash table
 int refresh_file_metadata_from_ss(const char* owner, const char* filename);

@@ -36,6 +36,9 @@ void do_request_access(char* args);
 void do_view_requests(char* args);
 // void do_grant_access(char* args); // Removed
 
+// Admin command: heavy topology reset and backup fan-out update
+void do_reset_topology(char* args);
+
 
 
 #endif // CLIENT_COMMANDS_H

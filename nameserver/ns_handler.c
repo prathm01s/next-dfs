@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <errno.h>
 #include "ns_handler.h"
 #include "ns_globals.h"
 #include "../common/protocol.h"
@@ -27,10 +28,39 @@ static void handle_exec(UserSession* session, MsgHeader* header);
 static void handle_folder_cmd(UserSession* session, MsgHeader* header);
 static void handle_req_access(UserSession* session, MsgHeader* header);
 static void handle_view_req_access(UserSession* session, MsgHeader* header);
+static void handle_reset_topology(UserSession* session, MsgHeader* header);
 // static void handle_grant_req_access(UserSession* session, MsgHeader* header); // Removed
 
 // For READ/WRITE/STREAM/UNDO/CHECKPOINT
 static void handle_ss_redirect(UserSession* session, MsgHeader* header);
+
+static int drain_payload_bytes(int sock, uint32_t payload_len) {
+    char junk[512];
+    uint32_t remaining = payload_len;
+    while (remaining > 0) {
+        uint32_t chunk = remaining > sizeof(junk) ? sizeof(junk) : remaining;
+        if (recv_payload(sock, junk, chunk) <= 0) {
+            return -1;
+        }
+        remaining -= chunk;
+    }
+    return 0;
+}
+
+static int recv_payload_checked(int sock, void* dst, size_t dst_size, uint32_t payload_len, const char* ctx) {
+    if (payload_len > dst_size) {
+        fprintf(stderr, "NS: Oversized payload in %s (%u > %zu). Draining and rejecting.\n",
+                ctx, payload_len, dst_size);
+        drain_payload_bytes(sock, payload_len);
+        errno = EMSGSIZE;
+        return -1;
+    }
+    if (recv_payload(sock, dst, payload_len) <= 0) {
+        fprintf(stderr, "NS: Failed receiving payload in %s\n", ctx);
+        return -1;
+    }
+    return 0;
+}
 
 // Helper to check ownership
 static bool is_owner(const char* username, const char* filename) {
@@ -105,6 +135,9 @@ void* handle_client_request(void* arg) {
                 break;
             case MSG_C2N_VIEW_REQ_ACCESS:
                 handle_view_req_access(session, &header);
+                break;
+            case MSG_C2N_RESET_TOPOLOGY:
+                handle_reset_topology(session, &header);
                 break;
             // MSG_C2N_GRANT_REQ_ACCESS removed - use ADDACCESS instead
 
@@ -237,9 +270,9 @@ static void handle_create(UserSession* session, MsgHeader* header) {
         return;
     }
     
-    // Get backup SS info
+    // Get first backup SS info (for operator log only)
     pthread_mutex_lock(&g_ss_list_mutex);
-    int backup_ss_id = ss->backup_ss_id;
+    int backup_ss_id = (ss->num_backup_servers > 0) ? ss->backup_ss_ids[0] : -1;
     StorageServer* backup_ss = NULL;
     if (backup_ss_id != -1) {
         backup_ss = get_ss_by_id(backup_ss_id);
@@ -312,7 +345,7 @@ static void handle_delete(UserSession* session, MsgHeader* header) {
         return;
     }
     
-    int backup_ss_id = file_node->backup_ss_id;
+    int primary_ss_id = file_node->primary_ss_id;
     
     StorageServer* ss = find_ss_for_file(session->username, payload.filename);
     if (!ss) {
@@ -327,21 +360,24 @@ static void handle_delete(UserSession* session, MsgHeader* header) {
         return;
     }
     
-    // 3. Tell BACKUP SS to delete file (if exists)
-    if (backup_ss_id != -1) {
+    // 3. Tell ALL assigned backup SSs to delete file (best-effort)
+    int backup_ids[MAX_BACKUP_SERVERS];
+    int backup_count = get_backup_targets_for_ss(primary_ss_id, backup_ids, MAX_BACKUP_SERVERS);
+    for (int i = 0; i < backup_count; i++) {
+        int backup_ss_id = backup_ids[i];
         pthread_mutex_lock(&g_ss_list_mutex);
         StorageServer* backup_ss = get_ss_by_id(backup_ss_id);
-        if (backup_ss && backup_ss->is_online) {
-            pthread_mutex_unlock(&g_ss_list_mutex);
-            printf("NS: Replicating DELETE to backup SS %d for file %s:%s\n", 
-                   backup_ss_id, session->username, payload.filename);
-            int backup_res = ss_request_response(backup_ss, MSG_N2S_DELETE_FILE, &payload, sizeof(payload));
-            if (backup_res != 0) {
-                fprintf(stderr, "NS: WARNING - Backup SS %d failed to delete file %s:%s\n",
-                        backup_ss_id, session->username, payload.filename);
-            }
-        } else {
-            pthread_mutex_unlock(&g_ss_list_mutex);
+        bool online = (backup_ss && backup_ss->is_online);
+        pthread_mutex_unlock(&g_ss_list_mutex);
+
+        if (!online) continue;
+
+        printf("NS: Replicating DELETE to backup SS %d for file %s:%s\n",
+               backup_ss_id, session->username, payload.filename);
+        int backup_res = ss_request_response(backup_ss, MSG_N2S_DELETE_FILE, &payload, sizeof(payload));
+        if (backup_res != 0) {
+            fprintf(stderr, "NS: WARNING - Backup SS %d failed to delete file %s:%s\n",
+                    backup_ss_id, session->username, payload.filename);
         }
     }
     
@@ -744,64 +780,56 @@ static void handle_folder_cmd(UserSession* session, MsgHeader* header) {
 }
 
 static void handle_ss_redirect(UserSession* session, MsgHeader* header) {
-    printf("DEBUG: handle_ss_redirect called, type=%d\n", header->type);
     Req_FileOp payload;
+    memset(&payload, 0, sizeof(payload));
     if (header->type == MSG_C2N_CHECKPOINT_REQ) {
         // For CHECKPOINT routing, the client sends Req_FileOp to NS to resolve SS location.
         // We only need the filename here (tag/command are sent later directly to SS).
         // Previously, we incorrectly read Req_Checkpoint here, corrupting the filename
         // and causing Access Denied for legitimate owners. Read Req_FileOp instead.
-        printf("DEBUG: Receiving CHECKPOINT routing payload (Req_FileOp) of size %u\n", header->payload_len);
-        recv_payload(session->client_sock, &payload, header->payload_len);
+        if (recv_payload_checked(session->client_sock, &payload, sizeof(payload),
+                                 header->payload_len, "C2N_CHECKPOINT_REQ") < 0) {
+            send_error_response_to_client(session->client_sock, "Invalid checkpoint request payload.");
+            return;
+        }
         payload.filename[MAX_FILENAME - 1] = '\0';
     } else {
-        printf("DEBUG: Receiving payload of size %u\n", header->payload_len);
-        recv_payload(session->client_sock, &payload, header->payload_len);
-        printf("DEBUG: Got filename: '%s'\n", payload.filename);
+        if (recv_payload_checked(session->client_sock, &payload, sizeof(payload),
+                                 header->payload_len, "C2N_SS_REDIRECT") < 0) {
+            send_error_response_to_client(session->client_sock, "Invalid file operation payload.");
+            return;
+        }
     }
     
     // 1. Check Access Control
     bool has_access = false;
-    printf("DEBUG: About to lock g_access_table_mutex\n");
     pthread_mutex_lock(&g_access_table_mutex);
-    printf("DEBUG: Mutex locked, checking access for user '%s' on file '%s'\n", session->username, payload.filename);
-    printf("DEBUG: g_access_table = %p\n", (void*)g_access_table);
     char* perms = user_ht_get_permission(g_access_table, session->username, payload.filename);
-    printf("DEBUG: Got perms = '%s'\n", perms ? perms : "NULL");
     
     if (header->type == MSG_C2N_READ_REQ || header->type == MSG_C2N_STREAM_REQ) {
-        printf("DEBUG: Checking READ/STREAM access\n");
         if (perms && strchr(perms, 'r')) {
-            printf("DEBUG: Found 'r' in perms\n");
             has_access = true;
         }
     } else if (header->type == MSG_C2N_WRITE_REQ || header->type == MSG_C2N_UNDO_REQ) {
-        printf("DEBUG: Checking WRITE/UNDO access\n");
         if (perms && strchr(perms, 'w')) has_access = true;
     } else if (header->type == MSG_C2N_CHECKPOINT_REQ) {
-        printf("DEBUG: Checking CHECKPOINT access (needs read permission)\n");
         // Checkpoint only needs read permission (it's like taking a snapshot)
         if (perms && strchr(perms, 'r')) has_access = true;
     }
     // Check ownership inline to avoid deadlock (we already hold the mutex)
     if (perms && strchr(perms, 'o')) {
-        printf("DEBUG: Found 'o' in perms, granting access\n");
         has_access = true; // Owner has all access
     }
     pthread_mutex_unlock(&g_access_table_mutex);
     
-    printf("DEBUG: has_access=%d\n", has_access);
     if (!has_access) {
-        printf("DEBUG: Access denied, sending error\n");
         send_error_response_to_client(session->client_sock, "Access Denied.");
         return;
     }
     
     // 2. Find the actual owner of the file
-    printf("DEBUG: Finding owner for file '%s'\n", payload.filename);
     char* file_owner = file_map_table_find_owner(g_file_map_table, payload.filename);
     if (!file_owner) {
-        printf("DEBUG: File not found in file map\n");
         send_error_response_to_client(session->client_sock, "File not found or Storage Server is offline.");
         return;
     }
@@ -810,33 +838,32 @@ static void handle_ss_redirect(UserSession* session, MsgHeader* header) {
     // For checkpoint operations, use special routing that tries primary then backup
     StorageServer* ss = NULL;
     if (header->type == MSG_C2N_CHECKPOINT_REQ) {
-        printf("DEBUG: Finding SS for CHECKPOINT on file '%s' (owner: %s)\n", payload.filename, file_owner);
         ss = find_ss_for_checkpoint(file_owner, payload.filename);
     } else {
-        printf("DEBUG: Finding SS for file '%s' (owner: %s)\n", payload.filename, file_owner);
         ss = find_ss_for_file(file_owner, payload.filename);
     }
     free(file_owner); // Free the owner string we got from file_map_table_find_owner
     
     if (!ss) {
-        printf("DEBUG: SS not found, sending error\n");
         send_error_response_to_client(session->client_sock, "File not found or Storage Server is offline.");
         return;
     }
     
-    printf("DEBUG: Found SS at %s:%d\n", ss->ip, ss->client_port);
     // 3. Send SS location back to client
     Res_SSLocation loc;
     strncpy(loc.ip, ss->ip, 16);
     loc.port = ss->client_port;
-    printf("DEBUG: Sending SS location to client\n");
     send_response(session->client_sock, MSG_N2C_SS_LOC, &loc, sizeof(loc));
-    printf("DEBUG: SS location sent successfully\n");
 }
 
 static void handle_req_access(UserSession* session, MsgHeader* header) {
     Req_FileOp payload;
-    recv_payload(session->client_sock, &payload, header->payload_len);
+    memset(&payload, 0, sizeof(payload));
+    if (recv_payload_checked(session->client_sock, &payload, sizeof(payload),
+                             header->payload_len, "C2N_REQ_ACCESS") < 0) {
+        send_error_response_to_client(session->client_sock, "Invalid access request payload.");
+        return;
+    }
 
     pthread_mutex_lock(&g_access_req_mutex);
     AccessRequest* new_req = (AccessRequest*)malloc(sizeof(AccessRequest));
@@ -881,4 +908,32 @@ static void handle_view_req_access(UserSession* session, MsgHeader* header) {
     free(buffer);
     
     send_response(session->client_sock, MSG_N2C_VIEW_REQ_ACCESS_RES, &res, sizeof(res));
+}
+
+static void handle_reset_topology(UserSession* session, MsgHeader* header) {
+    Req_ResetTopology payload;
+    memset(&payload, 0, sizeof(payload));
+    if (header->payload_len != sizeof(Req_ResetTopology)) {
+        fprintf(stderr, "NS: Invalid reset-topology payload length: %u (expected %zu)\n",
+                header->payload_len, sizeof(Req_ResetTopology));
+        if (drain_payload_bytes(session->client_sock, header->payload_len) < 0) {
+            return;
+        }
+        send_error_response_to_client(session->client_sock, "Failed to parse reset-topology payload.");
+        return;
+    }
+
+    if (recv_payload_checked(session->client_sock, &payload, sizeof(payload),
+                             header->payload_len, "C2N_RESET_TOPOLOGY") < 0) {
+        send_error_response_to_client(session->client_sock, "Failed to parse reset-topology payload.");
+        return;
+    }
+
+    char status[256];
+    int rc = reset_backup_topology(payload.num_backup_servers, status, sizeof(status));
+    if (rc == 0) {
+        send_success_response_to_client(session->client_sock, status);
+    } else {
+        send_error_response_to_client(session->client_sock, status);
+    }
 }

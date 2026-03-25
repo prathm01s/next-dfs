@@ -18,6 +18,7 @@ StorageServer* g_ss_list_head = NULL;
 int g_ss_count = 0;
 int g_ss_active_count = 0;
 int g_ss_id_counter = 0;
+int g_num_backup_servers = 2;
 pthread_mutex_t g_ss_list_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 UserList* g_user_list = NULL;

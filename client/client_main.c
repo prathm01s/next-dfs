@@ -119,6 +119,8 @@ int main(int argc, char* argv[]) {
             do_request_access(args);
         } else if (strcmp(command, "VIEWREQS") == 0) {
             do_view_requests(args);
+        } else if (strcmp(command, "RESETTOPOLOGY") == 0) {
+            do_reset_topology(args);
         }
         else if (strcmp(command, "help") == 0) {
             printf("Available Commands:\n");
@@ -129,6 +131,7 @@ int main(int argc, char* argv[]) {
             printf("  LIST\n");
             printf("  ADDACCESS -R|-W <file> <user>    REMACCESS <file> <user>\n");
             printf("  REQACCESS <file>    VIEWREQS\n");
+            printf("  RESETTOPOLOGY <numBackupServers>\n");
             printf("  CREATEFOLDER <dir>  VIEWFOLDER\n");
             printf("  OPEN [-c] <dir>     OPENPARENT\n");
             printf("  MOVE <file> <dir>   UPMOVE <file>\n");

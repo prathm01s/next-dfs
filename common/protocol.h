@@ -12,6 +12,7 @@
 #define MAX_FILENAME 256
 #define MAX_PATH 1024
 #define MAX_TAG 64
+#define MAX_BACKUP_SERVERS 8
 
 #define HEARTBEAT_INTERVAL 5  // Seconds
 #define HEARTBEAT_TIMEOUT 15 // Seconds
@@ -55,6 +56,8 @@ typedef enum {
     MSG_C2N_VIEW_REQ_ACCESS, // Payload: none
     MSG_N2C_VIEW_REQ_ACCESS_RES, // Payload: Res_View
     MSG_C2N_GRANT_REQ_ACCESS, // Payload: Req_Access
+
+    MSG_C2N_RESET_TOPOLOGY, // Payload: Req_ResetTopology
     
     MSG_N2C_GENERIC_OK,      // Payload: Res_Success
     MSG_N2C_GENERIC_FAIL,    // Payload: Res_Error
@@ -200,6 +203,10 @@ typedef struct {
     char tag[MAX_TAG];
 } Req_Checkpoint;
 
+typedef struct {
+    int num_backup_servers;
+} Req_ResetTopology;
+
 // N2C: SS Location
 typedef struct {
     char ip[16];
@@ -233,6 +240,7 @@ typedef struct {
     int client_port;
     char backup_ip[16];
     int backup_port;
+    int distance_to_ns;   // Distance metric from this SS to NS (geographical / latency proxy)
     uint32_t file_count;
     // Followed by file_count * sizeof(FileMetadata)
 } Req_SSRegister;
@@ -243,6 +251,10 @@ typedef struct {
     int backup_of_ss_id;
     char backup_ss_ip[16];      // IP of the backup SS (where to send replications)
     int backup_ss_port;         // Port of the backup SS (where to send replications)
+    int num_backup_servers;     // Number of backup targets assigned
+    int backup_ss_ids[MAX_BACKUP_SERVERS];
+    char backup_ss_ips[MAX_BACKUP_SERVERS][16];
+    int backup_ss_ports[MAX_BACKUP_SERVERS];
 } Res_SSRegisterAck;
 
 // S2S
@@ -270,12 +282,20 @@ typedef struct {
     int backup_ss_id;        // ID of backup SS
     char backup_ip[16];      // IP of backup SS
     int backup_port;         // Port of backup SS
+    int num_backup_servers;  // Number of target backups for full re-replication
+    int backup_ss_ids[MAX_BACKUP_SERVERS];
+    char backup_ips[MAX_BACKUP_SERVERS][16];
+    int backup_ports[MAX_BACKUP_SERVERS];
 } Req_ReReplicate;
 
 typedef struct {
     int backup_ss_id;        // ID of the SS this SS should back up (-1 if none)
     char backup_ip[16];      // IP of backup SS (empty if no backup)
     int backup_port;         // Port of backup SS (0 if no backup)
+    int num_backup_servers;  // Number of backup targets assigned
+    int backup_ss_ids[MAX_BACKUP_SERVERS];
+    char backup_ips[MAX_BACKUP_SERVERS][16];
+    int backup_ports[MAX_BACKUP_SERVERS];
 } Req_UpdateBackup;
 
 // SS->SS Recovery

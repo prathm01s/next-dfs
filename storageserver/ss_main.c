@@ -26,11 +26,14 @@ int g_ns_sock = -1;
 char g_ss_ip[16];
 int g_ss_client_port = -1;
 int g_ss_id = -1;
-char g_backup_ip[16];
-int g_backup_port = -1;
-pthread_mutex_t g_backup_config_mutex = PTHREAD_MUTEX_INITIALIZER;  // Protects g_backup_ip and g_backup_port
+int g_backup_count = 0;
+int g_backup_ss_ids[MAX_BACKUP_SERVERS];
+char g_backup_ips[MAX_BACKUP_SERVERS][16];
+int g_backup_ports[MAX_BACKUP_SERVERS];
+pthread_mutex_t g_backup_config_mutex = PTHREAD_MUTEX_INITIALIZER;  // Protects g_backup_count / IDs / IPs / ports
 FileLockMap g_file_lock_map;
 int g_repl_listen_port = -1; // Local replication listener port (argv[5])
+int g_distance_to_ns = 0;
 ReplicationQueue g_repl_queue;
 MetadataHashTable* g_metadata_table = NULL;
 volatile int g_shutdown = 0;  // Graceful shutdown flag
@@ -92,6 +95,27 @@ static void* checkpoint_thread(void* arg) {
 // `ss_data_{g_ss_id}` and then load any existing metadata / files.
 static pthread_t g_client_tid, g_repl_tid, g_hb_tid, g_ns_control_tid, g_checkpoint_tid; // Thread IDs for proper joins
 
+static int parse_int_in_range(const char* s, int min_v, int max_v, int* out) {
+    char* end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0') return -1;
+    if (v < min_v || v > max_v) return -1;
+    *out = (int)v;
+    return 0;
+}
+
+static int drain_socket_bytes(int sock, uint32_t payload_len) {
+    char drain_buf[1024];
+    uint32_t remaining = payload_len;
+    while (remaining > 0) {
+        uint32_t chunk = remaining > sizeof(drain_buf) ? sizeof(drain_buf) : remaining;
+        ssize_t n = recv(sock, drain_buf, chunk, 0);
+        if (n <= 0) return -1;
+        remaining -= (uint32_t)n;
+    }
+    return 0;
+}
+
 static void _connect_and_register(const char* ns_ip, int ns_port) {
     g_ns_sock = connect_to_server(ns_ip, ns_port);
     if (g_ns_sock < 0) {
@@ -106,10 +130,15 @@ static void _connect_and_register(const char* ns_ip, int ns_port) {
     // FIX: backup_ip should be THIS SS's IP (for replication listener), not target backup IP
     strncpy(reg.backup_ip, g_ss_ip, 16);  // Both ports are on the same SS!
     reg.backup_port = g_repl_listen_port;  // Advertise LOCAL replication listener port
+    reg.distance_to_ns = g_distance_to_ns;
     reg.file_count = 0; // We will load files AFTER we learn our SS ID
     
     // 1. Send registration header + payload
-    send_response(g_ns_sock, MSG_S2N_REGISTER, &reg, sizeof(reg));
+    if (send_response(g_ns_sock, MSG_S2N_REGISTER, &reg, sizeof(reg)) < 0) {
+        ss_log("FATAL: Failed to send registration to NS");
+        close(g_ns_sock);
+        exit(1);
+    }
     
     // No file list payload (file_count == 0)
     
@@ -120,9 +149,21 @@ static void _connect_and_register(const char* ns_ip, int ns_port) {
         close(g_ns_sock);
         exit(1);
     }
+
+    if (header.payload_len != sizeof(Res_SSRegisterAck)) {
+        ss_log("FATAL: Invalid registration ACK payload size %u (expected %zu)",
+               header.payload_len, sizeof(Res_SSRegisterAck));
+        close(g_ns_sock);
+        exit(1);
+    }
     
     Res_SSRegisterAck ack;
-    recv_payload(g_ns_sock, &ack, header.payload_len);
+    memset(&ack, 0, sizeof(ack));
+    if (recv_payload(g_ns_sock, &ack, header.payload_len) <= 0) {
+        ss_log("FATAL: Failed to receive registration ACK payload from NS");
+        close(g_ns_sock);
+        exit(1);
+    }
     
     g_ss_id = ack.new_ss_id;
     ss_log("MAIN: Registration complete. This SS ID is %d", g_ss_id);
@@ -135,12 +176,42 @@ static void _connect_and_register(const char* ns_ip, int ns_port) {
     ss_log("MAIN: Persistent log file initialized for SS ID %d", g_ss_id);
 
     // Initialize directory paths based on REAL SS ID (create only if first time)
-    snprintf(g_ss_root_dir, sizeof(g_ss_root_dir), "ss_data_%d", g_ss_id);
-    snprintf(g_ss_files_dir, sizeof(g_ss_files_dir), "%s/files", g_ss_root_dir);
-    snprintf(g_ss_undo_dir, sizeof(g_ss_undo_dir), "%s/undo", g_ss_root_dir);
-    snprintf(g_ss_checkpoint_dir, sizeof(g_ss_checkpoint_dir), "%s/checkpoints", g_ss_root_dir);
-    snprintf(g_ss_swap_dir, sizeof(g_ss_swap_dir), "%s/swap", g_ss_root_dir);
-    snprintf(g_metadata_db_path, sizeof(g_metadata_db_path), "%s/metadata.db", g_ss_root_dir);
+    int n = snprintf(g_ss_root_dir, sizeof(g_ss_root_dir), "ss_data_%d", g_ss_id);
+    if (n < 0 || n >= (int)sizeof(g_ss_root_dir)) {
+        ss_log("FATAL: Path construction overflow for g_ss_root_dir");
+        close(g_ns_sock);
+        exit(1);
+    }
+    n = snprintf(g_ss_files_dir, sizeof(g_ss_files_dir), "%s/files", g_ss_root_dir);
+    if (n < 0 || n >= (int)sizeof(g_ss_files_dir)) {
+        ss_log("FATAL: Path construction overflow for g_ss_files_dir");
+        close(g_ns_sock);
+        exit(1);
+    }
+    n = snprintf(g_ss_undo_dir, sizeof(g_ss_undo_dir), "%s/undo", g_ss_root_dir);
+    if (n < 0 || n >= (int)sizeof(g_ss_undo_dir)) {
+        ss_log("FATAL: Path construction overflow for g_ss_undo_dir");
+        close(g_ns_sock);
+        exit(1);
+    }
+    n = snprintf(g_ss_checkpoint_dir, sizeof(g_ss_checkpoint_dir), "%s/checkpoints", g_ss_root_dir);
+    if (n < 0 || n >= (int)sizeof(g_ss_checkpoint_dir)) {
+        ss_log("FATAL: Path construction overflow for g_ss_checkpoint_dir");
+        close(g_ns_sock);
+        exit(1);
+    }
+    n = snprintf(g_ss_swap_dir, sizeof(g_ss_swap_dir), "%s/swap", g_ss_root_dir);
+    if (n < 0 || n >= (int)sizeof(g_ss_swap_dir)) {
+        ss_log("FATAL: Path construction overflow for g_ss_swap_dir");
+        close(g_ns_sock);
+        exit(1);
+    }
+    n = snprintf(g_metadata_db_path, sizeof(g_metadata_db_path), "%s/metadata.db", g_ss_root_dir);
+    if (n < 0 || n >= (int)sizeof(g_metadata_db_path)) {
+        ss_log("FATAL: Path construction overflow for g_metadata_db_path");
+        close(g_ns_sock);
+        exit(1);
+    }
     ss_log("MAIN: Using persistent data directory: %s", g_ss_root_dir);
 
     ss_create_dirs(); // Creates if missing; idempotent on restart
@@ -196,18 +267,32 @@ static void _connect_and_register(const char* ns_ip, int ns_port) {
 
     // Threads will be joined in main() during shutdown. (No detach here.)
     
-    // FIX: Use backup info from NS (where to SEND replications) - with mutex protection
+    // Use backup info from NS (where to SEND replications) - with mutex protection
     pthread_mutex_lock(&g_backup_config_mutex);
-    if (ack.backup_of_ss_id != -1 && strlen(ack.backup_ss_ip) > 0) {
-        strncpy(g_backup_ip, ack.backup_ss_ip, 16);
-        g_backup_port = ack.backup_ss_port;
-        pthread_mutex_unlock(&g_backup_config_mutex);
-        ss_log("MAIN: Will send replications to: %s:%d", ack.backup_ss_ip, ack.backup_ss_port);
+    g_backup_count = ack.num_backup_servers;
+    if (g_backup_count < 0) g_backup_count = 0;
+    if (g_backup_count > MAX_BACKUP_SERVERS) g_backup_count = MAX_BACKUP_SERVERS;
+
+    for (int i = 0; i < MAX_BACKUP_SERVERS; i++) {
+        g_backup_ss_ids[i] = -1;
+        g_backup_ports[i] = 0;
+        strncpy(g_backup_ips[i], "", 16);
+    }
+    for (int i = 0; i < g_backup_count; i++) {
+        g_backup_ss_ids[i] = ack.backup_ss_ids[i];
+        g_backup_ports[i] = ack.backup_ss_ports[i];
+        strncpy(g_backup_ips[i], ack.backup_ss_ips[i], 16);
+        g_backup_ips[i][15] = '\0';
+    }
+    pthread_mutex_unlock(&g_backup_config_mutex);
+
+    if (g_backup_count > 0) {
+        ss_log("MAIN: Assigned %d replication target(s). Primary target: SS %d at %s:%d",
+               g_backup_count,
+               g_backup_ss_ids[0],
+               g_backup_ips[0],
+               g_backup_ports[0]);
     } else {
-        // No backup assigned
-        memset(g_backup_ip, 0, 16);
-        g_backup_port = 0;
-        pthread_mutex_unlock(&g_backup_config_mutex);
         ss_log("MAIN: No replication target assigned (single SS or no backup available)");
     }
     
@@ -219,20 +304,38 @@ static void _connect_and_register(const char* ns_ip, int ns_port) {
 }
 
 int main(int argc, char* argv[]) {
-    if (argc < 6) {
-        fprintf(stderr, "Usage: %s <ns_ip> <ns_port> <my_ip> <my_client_port> <my_backup_port>\n", argv[0]);
+    if (argc < 7) {
+        fprintf(stderr, "Usage: %s <ns_ip> <ns_port> <my_ip> <my_client_port> <my_backup_port> <distance_to_ns>\n", argv[0]);
         fprintf(stderr, "Note: <my_backup_port> is the port this SS listens on for replication.\n");
         exit(1);
     }
     
     char* ns_ip = argv[1];
-    int ns_port = atoi(argv[2]);
+    int ns_port = 0;
     strncpy(g_ss_ip, argv[3], 16);
-    g_ss_client_port = atoi(argv[4]);
-    g_repl_listen_port = atoi(argv[5]); // Local replication listener port
-    
-    // Initialize g_backup_ip to empty - will be set by NS during registration
-    memset(g_backup_ip, 0, 16);
+    g_ss_ip[15] = '\0';
+
+    if (parse_int_in_range(argv[2], 1, 65535, &ns_port) < 0 ||
+        parse_int_in_range(argv[4], 1, 65535, &g_ss_client_port) < 0 ||
+        parse_int_in_range(argv[5], 1, 65535, &g_repl_listen_port) < 0 ||
+        parse_int_in_range(argv[6], 0, 1000000000, &g_distance_to_ns) < 0) {
+        fprintf(stderr, "Invalid arguments. Expected valid ports (1-65535) and non-negative distance_to_ns.\n");
+        exit(1);
+    }
+
+    if (g_ss_client_port == g_repl_listen_port) {
+        fprintf(stderr, "Invalid arguments: client_port and backup_port must be different.\n");
+        exit(1);
+    }
+
+    pthread_mutex_lock(&g_backup_config_mutex);
+    g_backup_count = 0;
+    for (int i = 0; i < MAX_BACKUP_SERVERS; i++) {
+        g_backup_ss_ids[i] = -1;
+        g_backup_ports[i] = 0;
+        strncpy(g_backup_ips[i], "", 16);
+    }
+    pthread_mutex_unlock(&g_backup_config_mutex);
     
     // Check for loopback or wildcard IP usage which might confuse remote clients
     if (strcmp(g_ss_ip, "127.0.0.1") == 0 || strcmp(g_ss_ip, "localhost") == 0 || strcmp(g_ss_ip, "0.0.0.0") == 0) {
@@ -444,32 +547,53 @@ static void* ns_control_listener_thread(void* arg) {
         // Handle NS control messages
         if (header.type == MSG_N2S_UPDATE_BACKUP) {
             Req_UpdateBackup req;
-            recv_payload(g_ns_sock, &req, header.payload_len);
+            if (header.payload_len != sizeof(Req_UpdateBackup) ||
+                recv_payload(g_ns_sock, &req, sizeof(req)) <= 0) {
+                ss_log("NS_CONTROL: Invalid UPDATE_BACKUP payload (%u)", header.payload_len);
+                if (header.payload_len > sizeof(Req_UpdateBackup)) {
+                    drain_socket_bytes(g_ns_sock, header.payload_len - sizeof(Req_UpdateBackup));
+                }
+                continue;
+            }
             ss_handle_update_backup(g_ns_sock, &req);  // Don't send ACK back; NS doesn't expect it on this socket
         } else if (header.type == MSG_N2S_RE_REPLICATE_ALL) {
             Req_ReReplicate req;
-            recv_payload(g_ns_sock, &req, header.payload_len);
+            if (header.payload_len != sizeof(Req_ReReplicate) ||
+                recv_payload(g_ns_sock, &req, sizeof(req)) <= 0) {
+                ss_log("NS_CONTROL: Invalid RE_REPLICATE_ALL payload (%u)", header.payload_len);
+                if (header.payload_len > sizeof(Req_ReReplicate)) {
+                    drain_socket_bytes(g_ns_sock, header.payload_len - sizeof(Req_ReReplicate));
+                }
+                continue;
+            }
             ss_handle_re_replicate_all(g_ns_sock, &req);
         } else if (header.type == MSG_N2S_SYNC_FROM_BACKUP) {
             Req_SyncFromBackup req;
-            recv_payload(g_ns_sock, &req, header.payload_len);
+            if (header.payload_len != sizeof(Req_SyncFromBackup) ||
+                recv_payload(g_ns_sock, &req, sizeof(req)) <= 0) {
+                ss_log("NS_CONTROL: Invalid SYNC_FROM_BACKUP payload (%u)", header.payload_len);
+                if (header.payload_len > sizeof(Req_SyncFromBackup)) {
+                    drain_socket_bytes(g_ns_sock, header.payload_len - sizeof(Req_SyncFromBackup));
+                }
+                continue;
+            }
             ss_handle_sync_from_backup(g_ns_sock, &req);
         } else if (header.type == MSG_N2S_SYNC_TO_PRIMARY) {
             Req_SyncToPrimary req;
-            recv_payload(g_ns_sock, &req, header.payload_len);
+            if (header.payload_len != sizeof(Req_SyncToPrimary) ||
+                recv_payload(g_ns_sock, &req, sizeof(req)) <= 0) {
+                ss_log("NS_CONTROL: Invalid SYNC_TO_PRIMARY payload (%u)", header.payload_len);
+                if (header.payload_len > sizeof(Req_SyncToPrimary)) {
+                    drain_socket_bytes(g_ns_sock, header.payload_len - sizeof(Req_SyncToPrimary));
+                }
+                continue;
+            }
             ss_handle_sync_to_primary(g_ns_sock, &req);
         } else {
             ss_log("NS_CONTROL: Unexpected message type %d from NS (ignoring)", header.type);
             // Drain payload if any
             if (header.payload_len > 0) {
-                char drain_buf[4096];
-                uint32_t remaining = header.payload_len;
-                while (remaining > 0 && !g_shutdown) {
-                    uint32_t chunk = (remaining > sizeof(drain_buf)) ? sizeof(drain_buf) : remaining;
-                    ssize_t n = recv(g_ns_sock, drain_buf, chunk, 0);
-                    if (n <= 0) break;
-                    remaining -= n;
-                }
+                drain_socket_bytes(g_ns_sock, header.payload_len);
             }
         }
     }

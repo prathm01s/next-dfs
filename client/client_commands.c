@@ -5,6 +5,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
+#include <ctype.h>
 
 // --- Login ---
 
@@ -655,4 +656,34 @@ void do_view_requests(char* args) {
     } else {
         handle_generic_response(g_ns_sock, &header);
     }
+}
+
+void do_reset_topology(char* args) {
+    if (!args || strlen(args) == 0) {
+        fprintf(stderr, "Usage: RESETTOPOLOGY <numBackupServers>\n");
+        return;
+    }
+
+    while (isspace((unsigned char)*args)) args++;
+    if (*args == '\0') {
+        fprintf(stderr, "Usage: RESETTOPOLOGY <numBackupServers>\n");
+        return;
+    }
+
+    char* endptr = NULL;
+    long value = strtol(args, &endptr, 10);
+    while (endptr && isspace((unsigned char)*endptr)) endptr++;
+    if (endptr == args || (endptr && *endptr != '\0') || value < 0 || value > MAX_BACKUP_SERVERS) {
+        fprintf(stderr, "Invalid numBackupServers. Allowed range: 0-%d\n", MAX_BACKUP_SERVERS);
+        return;
+    }
+
+    Req_ResetTopology req;
+    req.num_backup_servers = (int)value;
+
+    if (send_request(g_ns_sock, MSG_C2N_RESET_TOPOLOGY, &req, sizeof(req)) < 0) {
+        fprintf(stderr, "Failed to send RESETTOPOLOGY request to Name Server.\n");
+        return;
+    }
+    handle_generic_response(g_ns_sock, NULL);
 }

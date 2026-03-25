@@ -13,12 +13,15 @@ extern char g_ss_ip[16];
 extern int g_ss_client_port;
 extern int g_ss_id;
 
-// Backup SS's info
-extern char g_backup_ip[16];
-extern int g_backup_port;
-extern pthread_mutex_t g_backup_config_mutex;  // Protects g_backup_ip and g_backup_port
-// Local replication listener port (distinct from g_backup_port which is remote target)
+// Backup SS targets info (replication fan-out)
+extern int g_backup_count;
+extern int g_backup_ss_ids[MAX_BACKUP_SERVERS];
+extern char g_backup_ips[MAX_BACKUP_SERVERS][16];
+extern int g_backup_ports[MAX_BACKUP_SERVERS];
+extern pthread_mutex_t g_backup_config_mutex;  // Protects g_backup_count / IDs / IPs / ports
+// Local replication listener port (distinct from remote backup target ports)
 extern int g_repl_listen_port;
+extern int g_distance_to_ns;
 
 // Global lock manager
 extern FileLockMap g_file_lock_map;
